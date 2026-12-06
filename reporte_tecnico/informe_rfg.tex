@@ -1,0 +1,267 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-nodecimaldot]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.15cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!45!black,citecolor=blue!45!black,urlcolor=blue!45!black}
+
+\lstdefinestyle{cppes}{
+  language=C++,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{green!35!black},
+  stringstyle=\color{red!45!black},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  numbersep=7pt,
+  frame=single,
+  rulecolor=\color{black!20},
+  breaklines=true,
+  showstringspaces=false,
+  tabsize=4,
+  columns=fullflexible,
+  literate=
+    {á}{{\'a}}1 {é}{{\'e}}1 {í}{{\'i}}1 {ó}{{\'o}}1 {ú}{{\'u}}1
+    {Á}{{\'A}}1 {É}{{\'E}}1 {Í}{{\'I}}1 {Ó}{{\'O}}1 {Ú}{{\'U}}1
+    {ñ}{{\~n}}1 {Ñ}{{\~N}}1 {ü}{{\"u}}1 {Ü}{{\"U}}1
+}
+\lstset{style=cppes}
+
+\title{\textbf{RFG sobre USearch: evaluación de un grafo plano refinado para búsqueda vectorial aproximada}}
+\author{Estudiante del curso de Estructuras de Datos Avanzadas}
+\date{5 de diciembre de 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Se presenta una integración experimental, escrita en C++, de un grafo de proximidad plano refinado (RFG) sobre USearch. El índice genera candidatos mediante proyecciones aleatorias ordenadas, refina la vecindad y aplica poda angular. Para iniciar cada búsqueda, usa centroides calculados con una variante ligera de \(k\)-means; la exploración posterior reutiliza buffers, tokens de visitados y prefetch. Se compara con HNSW usando \(k=75\), 75 consultas únicas y los vecinos de referencia de Fashion-MNIST y SIFT-1M. En la medición, RFG logra Recall@75 de 0.997689 y 0.980267, superando a HNSW en ambos conjuntos. El mayor recall exige más tiempo de construcción y consulta; no se atribuye a RFG una ventaja de velocidad que los datos no respaldan.
+\end{abstract}
+
+\noindent\textbf{Palabras clave:} búsqueda vectorial, ANN, grafo de proximidad, RFG, HNSW, USearch.
+
+\section{Introducción}
+
+La búsqueda de los \(k\) vectores más cercanos es una operación central en recuperación multimedia, recomendación y sistemas de similitud. Una búsqueda exacta sobre \(N\) vectores de dimensión \(d\) requiere evaluar, en general, \(O(Nd)\) componentes por consulta. Los índices aproximados (ANN) aceptan una pérdida controlada de exactitud para reducir el trabajo de consulta, pero el resultado depende tanto de la geometría del conjunto como de la estructura de datos y sus parámetros.
+
+Este trabajo implementa un índice RFG de una sola capa dentro del repositorio USearch \cite{vardanianusearch} y lo contrasta con su índice HNSW, sin modificar la implementación original de HNSW. El objetivo experimental prioritario es el Recall@75. La pregunta práctica no es si RFG es universalmente superior, sino si una configuración de alta exploración mejora el recall en los dos conjuntos y qué coste exige.
+
+\section{Fundamentos: estructuras espaciales y ANN}
+
+\subsection{Estructuras clásicas y dimensionalidad}
+
+El R-tree organiza objetos en rectángulos mínimos (MBR) y desciende por los nodos cuyos rectángulos intersectan la región de consulta \cite{guttman1984rtree}. En pocas dimensiones, los MBR pueden excluir una parte sustancial del espacio. Al crecer \(d\), el volumen ocupado por cajas delimitadoras se concentra y los MBR de subárboles distintos tienden a solaparse en datos de alta dimensión. Una consulta visita entonces muchas ramas, y el índice pierde selectividad hasta aproximarse al examen de gran parte de los datos.
+
+El R+-tree intenta evitar solapamientos entre regiones internas mediante particiones y replicación de objetos que cruzan límites \cite{sellis1987rplus}. Reduce un problema geométrico a cambio de más referencias y mantenimiento, pero no elimina el crecimiento dimensional de los límites. El R*-tree mejora heurísticamente la elección de particiones con criterios de área, margen y solapamiento \cite{beckmann1990rstar}; es una mejora importante en dominios espaciales moderados, no una cura para la concentración de volumen en 128 o 784 dimensiones.
+
+Quadtree y octree son estructuras jerárquicas diseñadas, respectivamente, para dos y tres dimensiones \cite{finkel1974quadtree,samet1984}. Su generalización a \(d\) dimensiones divide cada celda en hasta \(2^d\) subceldas por nivel. Incluso con ocupación dispersa, el coste potencial de ramificación hace inviable trasladar literalmente estas estructuras a SIFT-1M (128D) o Fashion-MNIST (784D). La maldición de la dimensionalidad afecta tanto a la cantidad de regiones como a la capacidad de sus límites para discriminar vecinos.
+
+\subsection{Particionamiento, proyecciones y grafos}
+
+Los métodos basados en particiones, como \(k\)-means, asignan puntos a centroides y pueden limitar la búsqueda a unas pocas celdas \cite{lloyd1982kmeans}. La cuantización reduce trabajo, aunque una consulta cercana a una frontera puede requerir sondear varias celdas; además, las particiones no garantizan preservar todos los vecinos exactos.
+
+Las proyecciones aleatorias ofrecen otra forma de construir candidatos: proyectar puntos sobre una dirección y conectar los próximos en el orden proyectado. La proyección reduce cada vector a un escalar para proponer relaciones, sin sustituir la distancia original al evaluar resultados. Un grafo de proximidad permite después navegar desde puntos de entrada hacia regiones prometedoras. HNSW combina grafos en varias capas jerárquicas y usa enlaces de largo alcance en los niveles superiores para acelerar el descenso \cite{malkov2018hnsw}. RFG, en esta integración, utiliza un único grafo plano: agrega candidatos de varias proyecciones, incorpora vecinos de vecinos durante el refinamiento y aplica poda de redundancia basada en distancias. Es una propuesta experimental distinta de HNSW, no una reimplementación de su jerarquía.
+
+\section{Arquitectura e implementación}
+
+\subsection{Módulos}
+
+La aplicación de benchmark carga matrices HDF5 y compara ejecutables separados para HNSW y RFG. Dentro del módulo propio, \texttt{configuracion.hpp} define parámetros y validación; \texttt{distancia.hpp} delega L2 cuadrada al despachador métrico de USearch; \texttt{construccion.hpp} crea y refina el grafo; \texttt{busqueda.hpp} implementa la exploración; e \texttt{indice.hpp} integra estado, almacenamiento y la interfaz del índice. El grafo final se almacena en formato compacto mediante desplazamientos y una lista contigua de vecinos.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  modulo/.style={draw,rounded corners,align=center,minimum width=2.55cm,minimum height=0.82cm,font=\small},
+  flujo/.style={-{Stealth[length=2mm]},thick},
+  node distance=0.62cm and 0.72cm
+]
+\node[modulo] (cfg) {\texttt{configuracion.hpp}\\parámetros};
+\node[modulo,right=of cfg] (dist) {\texttt{distancia.hpp}\\L2 / SIMD};
+\node[modulo,right=of dist] (build) {\texttt{construccion.hpp}\\proyección y poda};
+\node[modulo,right=of build] (idx) {\texttt{indice.hpp}\\grafo plano};
+\node[modulo,right=of idx] (search) {\texttt{busqueda.hpp}\\exploración};
+\node[modulo,below=0.8cm of build] (app) {Aplicación C++\\HDF5 y benchmark};
+\node[modulo,below=0.8cm of search] (out) {75 vecinos\\Recall@75 y tiempos};
+\draw[flujo] (cfg) -- (build);
+\draw[flujo] (dist) -- (build);
+\draw[flujo] (build) -- (idx);
+\draw[flujo] (idx) -- (search);
+\draw[flujo] (dist) to[bend left=22] (search);
+\draw[flujo] (app) -- (build);
+\draw[flujo] (app) -- (search);
+\draw[flujo] (search) -- (out);
+\end{tikzpicture}
+\caption{Separación de responsabilidades de la integración RFG. Las distancias siguen usando el despachador de USearch.}
+\label{fig:arquitectura}
+\end{figure}
+
+\subsection{Construcción y poda}
+
+Para cada proyección gaussiana se calcula un valor escalar por vector, se ordenan los vectores y se conectan los elementos dentro de una ventana local. La unión de las proyecciones produce un conjunto inicial de candidatos. En cada pasada de refinamiento se combinan enlaces salientes, inversos y vecinos de esos puntos; antes de expandir la frontera, se limita su tamaño al pool de construcción. Finalmente se seleccionan hasta \(R\) enlaces, rechazando uno cuando ya existe un vecino elegido suficientemente próximo a él en relación con su distancia al punto central. Esta regla reduce redundancia y conserva caminos diversos; no implica una garantía formal de conectividad ni de recall.
+
+\begin{lstlisting}[caption={Conexiones locales en el orden de una proyección (fragmento de \texttt{construccion.hpp}).},label={lst:proyeccion}]
+for (std::size_t desfase = 1;
+     desfase <= configuracion_.ventana_proyeccion; ++desfase) {
+    if (i >= desfase)
+        adyacencia[posicion].push_back(
+            proyectados[i - desfase].second);
+    if (i + desfase < cantidad)
+        adyacencia[posicion].push_back(
+            proyectados[i + desfase].second);
+}
+\end{lstlisting}
+
+\begin{lstlisting}[caption={Poda por redundancia relativa antes de almacenar los enlaces (fragmento real de \texttt{construccion.hpp}).},label={lst:poda}]
+for (std::uint32_t candidato : candidatos) {
+    distance_t const distancia_nodo =
+        distancia_(static_cast<std::uint32_t>(i), candidato);
+    bool conservar = true;
+    for (std::uint32_t elegido : seleccionados)
+        if (distancia_(candidato, elegido) <
+            configuracion_.alfa * distancia_nodo) {
+            conservar = false;
+            break;
+        }
+    if (conservar) {
+        seleccionados.push_back(candidato);
+        if (seleccionados.size() == configuracion_.conectividad)
+            break;
+    }
+}
+\end{lstlisting}
+
+\subsection{Búsqueda y buffers}
+
+La consulta selecciona entre los puntos de entrada los más cercanos, y explora enlaces con una frontera de prioridad. El conjunto de mejores candidatos mantiene un radio de corte: cuando la frontera ya no puede mejorar el conjunto limitado por \texttt{expansion\_busqueda}, la exploración termina. \texttt{search\_into} limpia y reutiliza el buffer de salida proporcionado por el llamador; el benchmark reserva capacidad antes de iniciar la medición. La API convencional que devuelve un resultado mantiene su comportamiento de compatibilidad.
+
+\begin{lstlisting}[caption={Exploración, prefetch y parada temprana (fragmento de \texttt{busqueda.hpp}).},label={lst:busqueda}]
+while (!contexto->frontera.empty()) {
+    std::pop_heap(contexto->frontera.begin(),
+                  contexto->frontera.end(), orden_cercano_rfg_t{});
+    candidato_rfg_t const candidato = contexto->frontera.back();
+    contexto->frontera.pop_back();
+    ++resultado.visited_members;
+    if (contexto->mejores.size() >= expansion &&
+        candidato.distancia > radio)
+        break;
+
+    for (std::size_t arista = desplazamientos_[candidato.posicion];
+         arista < desplazamientos_[candidato.posicion + 1]; ++arista) {
+        std::uint32_t const vecino = vecinos_[arista];
+        if (contexto->visitado_token[vecino] == contexto->generacion_token)
+            continue;
+        f32_t const* vector_vecino =
+            vectores_.data() + static_cast<std::size_t>(vecino) * dimensiones();
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(vector_vecino, 0, 1);
+        if (arista + 4 < desplazamientos_[candidato.posicion + 1])
+            __builtin_prefetch(vecinos_.data() + arista + 4, 0, 1);
+#endif
+        distance_t const distancia = distancia_(consulta, vector_vecino);
+        ofrecer(vecino, distancia);
+    }
+}
+\end{lstlisting}
+
+La marca de visita es un arreglo de generaciones: cada consulta incrementa el token y solo se reinicia el arreglo si el contador desborda. Así se evita limpiar \(N\) marcas en cada consulta. La métrica L2 se invoca mediante el despachador de USearch, que selecciona el kernel SIMD disponible para la plataforma; el prefetch prepara el vector y las aristas siguientes. Estas decisiones reducen tráfico de memoria y trabajo administrativo, pero no cambian la distancia ni garantizan menor latencia que HNSW.
+
+\subsection{Enrutamiento por centroides}
+
+Al finalizar la construcción del grafo, RFG toma una muestra aleatoria de hasta 8\,192 vectores, inicializa 64 centroides y ejecuta tres iteraciones de asignación y promedio (Lloyd). Para cada centro guarda ocho representantes de la muestra más cercanos al centro. En una consulta compara con los 64 centroides y comienza desde los representantes de los ocho centros más cercanos en Fashion-MNIST o los 16 más cercanos en SIFT-1M; agrega además cuatro puntos de respaldo del grafo. Los centroides enrutan hacia entradas plausibles, pero la búsqueda de vecinos sigue recorriendo el mismo grafo plano podado: no es una capa adicional de navegación como HNSW.
+
+\section{Protocolo experimental}
+
+Se usaron los archivos HDF5 de ANN-Benchmarks con matrices \texttt{train}, \texttt{test} y \texttt{neighbors} \cite{aumuller2020annbenchmarks}. Fashion-MNIST contiene 60\,000 vectores base de 784 dimensiones \cite{xiao2017fashionmnist}; SIFT-1M contiene 1\,000\,000 de 128 dimensiones y sigue la tradición de evaluación de descriptores SIFT \cite{jegou2011pq}. En ambos casos se empleó L2 cuadrada y los vecinos de referencia almacenados en \texttt{neighbors}. El nombre de opción \texttt{mnist} de la aplicación selecciona Fashion-MNIST, no el MNIST original de 70\,000 imágenes.
+
+Cada benchmark escogió 75 filas de prueba sin reemplazo, con semilla 42, y solicitó \(k=75\). Por tanto, Recall@75 se calculó como el número de IDs recuperados que pertenecen a los primeros 75 vecinos de referencia, dividido por \(75\times75\). Se usaron cuatro hilos y compilación Release con \texttt{-O3}. El tiempo de indexado incluye la inserción de vectores y la construcción de la estructura; el tiempo de consulta es la media de esas 75 consultas. La configuración de HNSW es la usada por el ejecutable original del benchmark, sin cambios al código de HNSW.
+
+Para RFG se fijaron 16 proyecciones, ventana 2, pool de candidatos 64, dos pasadas de refinamiento y \(\alpha=1.0\). Fashion-MNIST usó conectividad 12 y expansión 150; SIFT-1M, conectividad 64 y expansión 300. Se emplearon 8 y 16 centros de entrada, respectivamente, con cuatro puntos de respaldo en ambos casos. La muestra de centroides fue de 8\,192, con 64 centros, tres iteraciones y ocho representantes por centro. La medición representa una ejecución por combinación y una muestra fija de consultas: sirve para comparar esta configuración bajo el mismo protocolo, pero no estima intervalos de confianza ni variabilidad entre semillas. Las cifras de latencia dependen del equipo, temperatura, carga concurrente y compilador.
+
+\section{Resultados}
+
+\subsection{Dataset 1: Fashion-MNIST}
+
+\begin{table}[H]
+\centering
+\caption{Fashion-MNIST: resultados con \(k=75\), 75 consultas y cuatro hilos.}
+\label{tab:fashion}
+\begin{tabular}{lrrr}
+\toprule
+Motor & Recall@75 & Indexado (s) & Consulta media (ms) \\
+\midrule
+USearch + HNSW & 0.995911 & 6.19461 & 0.437471 \\
+USearch + RFG  & \textbf{0.997689} & 62.0579 & 0.475289 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+RFG mejora el recall en 0.1778 puntos porcentuales respecto de HNSW. El valor observado no debe interpretarse como exactitud garantizada fuera de esta muestra. El índice requiere unas 10.0 veces más tiempo de construcción y su latencia promedio es aproximadamente 1.09 veces la de HNSW. El enrutamiento ayuda a acotar los puntos de partida, aunque no compensa totalmente el coste de recorrer más candidatos en 784 dimensiones.
+
+\subsection{Dataset 2: SIFT-1M}
+
+\begin{table}[H]
+\centering
+\caption{SIFT-1M: resultados con \(k=75\), 75 consultas y cuatro hilos.}
+\label{tab:sift}
+\begin{tabular}{lrrr}
+\toprule
+Motor & Recall@75 & Indexado (s) & Consulta media (ms) \\
+\midrule
+USearch + HNSW & 0.953067 & 91.5779 & 0.394989 \\
+USearch + RFG  & \textbf{0.980267} & 564.134 & 3.45221 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+En SIFT-1M, RFG mejora Recall@75 en 2.7200 puntos porcentuales. La construcción tardó 9 min 24 s, unas 6.16 veces el tiempo de HNSW, y la consulta media fue 8.74 veces más lenta. La expansión 300 es mayor que la de Fashion, y el millón de vectores, el grado 64 y el refinamiento de construcción elevan el coste offline. Este resultado favorece RFG cuando la prioridad es recall y se acepta tanto el mayor coste de indexado como la latencia adicional.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\linewidth]{recall_at_75.png}
+\caption{Comparación de Recall@75. El eje vertical comienza en 0.94 para hacer legibles las diferencias; las etiquetas muestran los valores exactos.}
+\label{fig:recall}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\linewidth]{tiempo_indizado.png}
+\caption{Tiempo de indexado por conjunto.}
+\label{fig:indexado}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\linewidth]{tiempo_consulta.png}
+\caption{Latencia media por consulta.}
+\label{fig:latencia}
+\end{figure}
+
+\subsection{Discusión}
+
+Los resultados confirman que, con el perfil medido, RFG supera a HNSW en Recall@75 en ambos conjuntos, con una diferencia mayor en SIFT-1M. No se alcanza 0.999 en ninguno de los dos perfiles medidos. La mejora no es gratuita: la construcción del grafo y la exploración de candidatos elevan el tiempo, y HNSW conserva menor latencia media en ambos conjuntos. El enrutamiento por centroides, inspirado en particionamiento por \(k\)-means, reduce el coste de encontrar entradas iniciales; el token de visitas, el prefetch y el kernel SIMD de USearch optimizan el bucle caliente. Son mejoras de ingeniería complementarias a los conceptos de EDA, no evidencia de que RFG sea globalmente más rápido.
+
+El comportamiento concuerda con el propósito de un índice ANN: los parámetros de grado, pool, semillas y expansión desplazan el compromiso entre recall, memoria, indexado y consulta. La poda evita almacenar indiscriminadamente todas las aristas de las proyecciones, mientras que la búsqueda con más entradas y un \texttt{ef}-like mayor reduce el riesgo de quedarse en una región local. Aun así, este estudio no compara memoria residente, rendimiento bajo concurrencia ni múltiples distribuciones de consultas, y no demuestra superioridad general frente a HNSW.
+
+\section{Conclusiones}
+
+Se integró en USearch un índice RFG modular de una capa, con construcción paralela por proyecciones, refinamiento de vecinos, poda angular, enrutamiento por centroides, distancia L2 del despachador de USearch y búsqueda con buffers reutilizables. La evaluación con 75 consultas únicas y \(k=75\) produjo Recall@75 de 0.997689 en Fashion-MNIST y 0.980267 en SIFT-1M, por encima de HNSW en las mismas muestras. A cambio, RFG tarda más en indexar y consultar; las mediciones no sustentan una ventaja de latencia.
+
+El resultado respalda RFG cuando la métrica prioritaria es recall y se toleran más tiempo de indexado y latencia de consulta. No respalda afirmar que RFG sea más rápido. Como trabajo futuro se recomienda repetir con varias semillas, medir memoria y percentiles de latencia, y trazar una curva recall-tiempo ajustando expansión y conectividad en lugar de comunicar un único punto operativo.
+
+\renewcommand{\refname}{Referencias}
+\bibliographystyle{plain}
+\bibliography{referencias}
+
+\end{document}

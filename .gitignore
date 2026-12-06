@@ -9,6 +9,18 @@ bin
 *.usearch
 .cache
 
+# Local RFG benchmark inputs and generated data
+/.venv/
+/datos/
+/fashion-mnist-784-euclidean.hdf5
+/sift-128-euclidean.hdf5
+/bench_real
+/build_rfg/
+/build_rfg_apps/
+/resultados_*.txt
+*.hdf5
+/GUIA_DEFENSA.md
+
 # C++ builds
 /build
 /build_release
